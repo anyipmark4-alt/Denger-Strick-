@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Denger Strick - Professional Browser FPS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+body{margin:0;overflow:hidden;background:#000;font-family:Arial;color:white}
+#menu{position:absolute;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;background:#000;z-index:10}
+button{padding:10px 25px;background:#b30000;color:white;border:none;margin:5px;font-size:16px;cursor:pointer}
+textarea{width:320px;height:100px;margin:5px}
+#hud{position:absolute;top:10px;left:10px;display:none;font-size:14px}
+#crosshair{position:absolute;top:50%;left:50%;width:14px;height:14px;margin-left:-7px;margin-top:-7px;border:2px solid red;border-radius:50%;display:none;transition:0.1s}
+#chat{position:absolute;bottom:30px;right:10px;width:250px;height:140px;background:#111;overflow:auto;padding:5px;font-size:12px}
+#chatInput{position:absolute;bottom:5px;right:10px;width:200px}
+</style>
+</head>
+<body>
+
+<div id="menu">
+<h1 style="color:red;">DENGER STRICK</h1>
+<button onclick="createRoom()">Create Room</button>
+<button onclick="joinRoom()">Join Room</button>
+<textarea id="signalData" placeholder="Connection Code"></textarea>
+<button onclick="connectPeer()">Connect</button>
+<button onclick="startGame()">Start Game</button>
+</div>
+
+<div id="hud">
+<div id="healthUI">Health: 100</div>
+<div id="ammoUI">Ammo: 30</div>
+<div id="weaponUI">Weapon: Rifle</div>
+<div id="killsUI">Kills: 0</div>
+</div>
+
+<div id="crosshair"></div>
+<div id="chat"></div>
+<input id="chatInput" placeholder="Enter to chat" onkeydown="if(event.key==='Enter'){sendMessage()}">
+
+<canvas id="gameCanvas"></canvas>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+
+<script>
+// ================= CORE =================
+let scene,camera,renderer,clock;
+let velocity=new THREE.Vector3();
+let direction=new THREE.Vector3();
+let bullets=[],enemies=[];
+let health=100,ammo=30,kills=0;
+let currentWeapon="rifle";
+let canShoot=true,reloading=false;
+let peer,dc,otherPlayer;
+
+// ================= WEBRTC =================
+async function createRoom(){
+peer=new RTCPeerConnection();
+dc=peer.createDataChannel("game");
+setupDC();
+let offer=await peer.createOffer();
+await peer.setLocalDescription(offer);
+peer.onicecandidate=e=>{if(!e.candidate)signalData.value=btoa(JSON.stringify(peer.localDescription));}
+}
+async function joinRoom(){
+peer=new RTCPeerConnection();
+peer.ondatachannel=e=>{dc=e.channel;setupDC();}
+peer.onicecandidate=e=>{if(!e.candidate)signalData.value=btoa(JSON.stringify(peer.localDescription));}
+}
+async function connectPeer(){
+let data=JSON.parse(atob(signalData.value));
+await peer.setRemoteDescription(data);
+if(data.type==="offer"){
+let answer=await peer.createAnswer();
+await peer.setLocalDescription(answer);
+}
+}
+function setupDC(){
+dc.onmessage=e=>{
+let msg=JSON.parse(e.data);
+if(msg.type==="move" && otherPlayer){
+otherPlayer.position.set(msg.x,msg.y,msg.z);
+otherPlayer.rotation.y=msg.ry;
+}
+if(msg.type==="damage"){
+health-=msg.amount;
+updateHUD();
+}
+if(msg.type==="chat")appendChat("Friend: "+msg.text);
+};
+}
+
+// ================= START =================
+function startGame(){
+menu.style.display="none";
+hud.style.display="block";
+crosshair.style.display="block";
+init(); animate();
+}
+
+// ================= INIT =================
+function init(){
+clock=new THREE.Clock();
+scene=new THREE.Scene();
+scene.background=new THREE.Color(0x0a0f1c);
+scene.fog=new THREE.Fog(0x0a0f1c,20,120);
+
+camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.1,1000);
+camera.position.set(0,2,10);
+
+renderer=new THREE.WebGLRenderer({canvas:gameCanvas,antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;
+
+// LIGHTING
+let hemi=new THREE.HemisphereLight(0xffffff,0x222233,0.6);
+scene.add(hemi);
+let dir=new THREE.DirectionalLight(0xffffff,1);
+dir.position.set(10,20,10);
+dir.castShadow=true;
+scene.add(dir);
+
+// FLOOR
+let floor=new THREE.Mesh(
+new THREE.PlaneGeometry(400,400),
+new THREE.MeshStandardMaterial({color:0x222831})
+);
+floor.rotation.x=-Math.PI/2;
+floor.receiveShadow=true;
+scene.add(floor);
+
+// other player
+otherPlayer=new THREE.Mesh(
+new THREE.BoxGeometry(1,2,1),
+new THREE.MeshStandardMaterial({color:0x00ffff})
+);
+scene.add(otherPlayer);
+
+spawnEnemies(12);
+
+document.body.requestPointerLock();
+document.addEventListener("mousemove",mouseLook);
+document.addEventListener("keydown",keyDown);
+document.addEventListener("keyup",keyUp);
+document.addEventListener("click",shoot);
+}
+
+// ================= MOVEMENT =================
+let keys={};
+function keyDown(e){
+keys[e.key]=true;
+if(e.key==="1"){currentWeapon="rifle";weaponUI.innerText="Weapon: Rifle";}
+if(e.key==="2"){currentWeapon="sniper";weaponUI.innerText="Weapon: Sniper";}
+if(e.key==="r")reload();
+}
+function keyUp(e){keys[e.key]=false;}
+
+function updateMovement(delta){
+let speed=keys["Shift"]?10:5;
+direction.set(0,0,0);
+if(keys["w"])direction.z-=1;
+if(keys["s"])direction.z+=1;
+if(keys["a"])direction.x-=1;
+if(keys["d"])direction.x+=1;
+direction.normalize();
+velocity.addScaledVector(direction,speed*delta);
+camera.position.addScaledVector(velocity,delta);
+velocity.multiplyScalar(0.9);
+
+if(dc && dc.readyState==="open"){
+dc.send(JSON.stringify({
+type:"move",
+x:camera.position.x,
+y:camera.position.y,
+z:camera.position.z,
+ry:camera.rotation.y
+}));
+}
+}
+
+// ================= SHOOT =================
+function shoot(){
+if(!canShoot||ammo<=0||reloading)return;
+canShoot=false;
+setTimeout(()=>canShoot=true,currentWeapon==="sniper"?800:150);
+
+ammo--;
+updateHUD();
+
+let damage=currentWeapon==="sniper"?80:25;
+
+let bullet=new THREE.Mesh(
+new THREE.SphereGeometry(0.15),
+new THREE.MeshBasicMaterial({color:0xffff00})
+);
+bullet.position.copy(camera.position);
+bullet.velocity=new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+bullet.userData={damage};
+scene.add(bullet);
+bullets.push(bullet);
+
+// recoil
+camera.rotation.x+=0.03;
+crosshair.style.transform="scale(1.5)";
+setTimeout(()=>crosshair.style.transform="scale(1)",100);
+}
+
+// ================= RELOAD =================
+function reload(){
+if(reloading)return;
+reloading=true;
+setTimeout(()=>{
+ammo=30;
+reloading=false;
+updateHUD();
+},1500);
+}
+
+// ================= ENEMIES =================
+function spawnEnemies(n){
+for(let i=0;i<n;i++){
+let type=Math.random();
+let color=type<0.4?0xff4444:type<0.7?0x00ff00:0x888888;
+let hp=type<0.4?40:type<0.7?70:200;
+
+let e=new THREE.Mesh(
+new THREE.BoxGeometry(2,2,2),
+new THREE.MeshStandardMaterial({color})
+);
+e.position.set(Math.random()*80-40,1,Math.random()*-80);
+e.userData={hp,type};
+scene.add(e);
+enemies.push(e);
+}
+}
+
+function updateEnemies(delta){
+enemies.forEach((e,i)=>{
+let dist=e.position.distanceTo(camera.position);
+if(e.userData.type>0.7 && dist<20) return; // sniper keep distance
+
+let dir=new THREE.Vector3().subVectors(camera.position,e.position).normalize();
+e.position.addScaledVector(dir,delta*2);
+
+if(dist<2){
+health-=20*delta;
+updateHUD();
+if(dc && dc.readyState==="open")
+dc.send(JSON.stringify({type:"damage",amount:10*delta}));
+}
+});
+}
+
+// ================= BULLETS =================
+function updateBullets(delta){
+bullets.forEach((b,bi)=>{
+b.position.addScaledVector(b.velocity,delta*60);
+enemies.forEach((e,ei)=>{
+if(b.position.distanceTo(e.position)<1.5){
+e.userData.hp-=b.userData.damage;
+if(e.userData.hp<=0){
+scene.remove(e);
+enemies.splice(ei,1);
+kills++;
+updateHUD();
+}
+scene.remove(b);
+bullets.splice(bi,1);
+}
+});
+});
+}
+
+// ================= CAMERA =================
+function mouseLook(e){
+if(!document.pointerLockElement)return;
+camera.rotation.y-=e.movementX*0.002;
+camera.rotation.x-=e.movementY*0.002;
+}
+
+// ================= HUD =================
+function updateHUD(){
+healthUI.innerText="Health: "+Math.floor(health);
+ammoUI.innerText="Ammo: "+ammo;
+killsUI.innerText="Kills: "+kills;
+}
+
+// ================= CHAT =================
+function sendMessage(){
+let msg=chatInput.value;
+if(!msg)return;
+appendChat("Me: "+msg);
+if(dc && dc.readyState==="open")
+dc.send(JSON.stringify({type:"chat",text:msg}));
+chatInput.value="";
+}
+function appendChat(t){
+chat.innerHTML+=t+"<br>";
+chat.scrollTop=chat.scrollHeight;
+}
+
+// ================= LOOP =================
+function animate(){
+requestAnimationFrame(animate);
+let delta=clock.getDelta();
+updateMovement(delta);
+updateEnemies(delta);
+updateBullets(delta);
+renderer.render(scene,camera);
+}
+</script>
+</body>
+</html>

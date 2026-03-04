@@ -1,1 +1,0 @@
-# Denger-Strick-
